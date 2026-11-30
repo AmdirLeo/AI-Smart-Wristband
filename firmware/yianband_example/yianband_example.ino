@@ -9,7 +9,7 @@
  *        —— App 缓冲 10–20 秒窗口后调用 model_service /api/predict 做跌倒识别
  *      - st 帧 0.5Hz：合加速度/姿态/静止/电量/屏幕诊断（实时页展示）
  *   2. 端侧跌倒初筛（冲击 + 持续静止 → ev{fall}，保留本地提示）
- *   3. D6 短按松开（<1s）SOS；D6 长按（≥1.5s）或 D7 取消
+ *   3. D6 按下后松开（未走成长按取消）SOS；D6 长按（≥1.5s）或 D7 取消
  *
  * 依赖（arduino-cli）：
  *   arduino-cli core install Seeeduino:nrf52
@@ -27,7 +27,7 @@
  *             st 帧的 "scr" 字段为屏幕诊断：0 未检测到 / 1 检测到未初始化 / 2 已就绪
  *             当前使用 D4/D5 硬件 I2C 和全帧缓冲刷新。
  *   扬声器播放 I2S 提示音（非语音）；USB 115200 输入 a/v/t/x：声音/振动/两者/停止
- *   测试各持续 2 秒，无需 BLE；SOS 提示 1.2 秒，跌倒提示 10 秒，取消立即停止
+ *   测试各持续 2 秒，无需 BLE；SOS 提示持续到取消，跌倒提示 10 秒，取消立即停止
  */
 
 #include <bluefruit.h>
@@ -39,7 +39,7 @@
 #include "BandCommands.h"
 #include "LocalFeedback.h"
 
-#define FIRMWARE_VERSION "io-20261130-1"
+#define FIRMWARE_VERSION "io-20261130-2"
 
 #define DEVICE_NAME   "YianBand"   // 可改为 YianBand-01 等区分不同老人
 #define PIN_BTN_SOS   D6
@@ -56,6 +56,7 @@ LSM6DS3 imu(I2C_MODE, 0x6A);       // 板载 LSM6DS3TR-C
 U8G2_SH1106_128X64_NONAME_F_HW_I2C *u8g2 = nullptr;
 uint8_t scrAddr8 = 0x78;           // 探测到的 8 位地址（0x78=0x3C / 0x7A=0x3D）
 int     scrState = 0;              // 0 未检测到 / 1 已检测未初始化 / 2 已就绪
+uint8_t scrProbe3c = 255, scrProbe3d = 255; // I2C 返回码；255 表示尚未探测
 bool     screenReady = false;      // 屏幕是否已初始化（断电/拔出后需重新 init）
 #define SCREEN_FONT u8g2_font_wqy12_t_gb2312   // 中文 12px（GB2312 全集）
 float    gNow = 1.0f;              // 供屏幕显示的最新合加速度
@@ -89,6 +90,8 @@ SosControls buttons;
 BandCommands commands;
 bool sosAlerting = false;
 uint32_t sosNoticeUntil = 0;
+uint32_t maxButtonGapMs = 0;
+bool pauseRawForDiagnostics = false;
 
 
 // 分片发送：BLEUart 内部 FIFO 一次只接受约 MTU-3 字节（默认 MTU=23 时仅 20），
@@ -142,7 +145,9 @@ void startSosAlert() {
   sosAlerting = true;
   countdownActive = false;
   inImpact = false;
-  LocalFeedback::start(true, true, 1200);
+  // Keep the local alarm active until the cancel button or sos-off command.
+  // LocalFeedback treats duration=0 as latched (manual-stop) mode.
+  LocalFeedback::start(true, true, 0);
 }
 
 void cancelAlert(bool notifyApp) {
@@ -172,14 +177,25 @@ void commandTask() {
 }
 
 void buttonTask(uint32_t now, bool connected) {
-  static bool sosRaw = false;
+  static uint32_t lastPoll = 0;
+  static bool previousSos = false, previousCancel = false;
   const bool sosPressed = digitalRead(PIN_BTN_SOS) == LOW;
   const bool cancelPressed = digitalRead(PIN_BTN_CANCEL) == LOW;
-  if (sosPressed != sosRaw) {   // 边沿日志：连极短的点按也能在串口看到
-    sosRaw = sosPressed;
-    if (Serial) { Serial.print("[btn] D6 "); Serial.println(sosPressed ? "down" : "up"); }
-  }
+  const uint32_t gap = now - lastPoll;
+  lastPoll = now;
+  if (gap > maxButtonGapMs) maxButtonGapMs = gap;
   const SosAction action = buttons.update(sosPressed, cancelPressed, now);
+  if (Serial && (sosPressed != previousSos || cancelPressed != previousCancel ||
+                 action != SosAction::none)) {
+    char line[160];
+    snprintf(line, sizeof(line), "key ms=%lu D6=%d D7=%d stable=%d hold_ms=%lu gap_ms=%lu action=%d suppress=%d\n",
+             (unsigned long)now, !sosPressed, !cancelPressed, buttons.sos.down,
+             (unsigned long)(now - buttons.sos.pressedAt), (unsigned long)gap,
+             (int)action, buttons.suppressTap);
+    Serial.print(line);
+  }
+  previousSos = sosPressed;
+  previousCancel = cancelPressed;
   if (action == SosAction::cancel) {
     if (Serial) Serial.println("[btn] hold/cancel -> cancel");
     cancelAlert(true);
@@ -211,7 +227,10 @@ int readBattery() {  // XIAO Sense Plus 的 VBAT 分压（ADC_BAT），按电池
 // 屏幕在位探测：硬件 I2C 上对地址发一次传输，NACK/错误 = 不在位
 bool screenPresent(uint8_t addr8) {
   Wire.beginTransmission(addr8 >> 1);   // 0x78>>1 = 0x3C
-  return Wire.endTransmission() == 0;
+  const uint8_t result = Wire.endTransmission();
+  if (addr8 == 0x78) scrProbe3c = result;
+  if (addr8 == 0x7A) scrProbe3d = result;
+  return result == 0;
 }
 
 // 初始化/重新初始化屏幕（重插或断电恢复后调用）
@@ -320,7 +339,12 @@ void serialDiagnostics() {
   Serial.print(" scr="); Serial.print(scrState);
   Serial.print(" ready="); Serial.print(screenReady ? 1 : 0);
   Serial.print(" scr_retry="); Serial.print(scrReinitLeft);
-  Serial.print(" dma="); Serial.println(LocalFeedback::dmaBlocks);
+  Serial.print(" dma="); Serial.print(LocalFeedback::dmaBlocks);
+  Serial.print(" i2c3c="); Serial.print(scrProbe3c);
+  Serial.print(" i2c3d="); Serial.print(scrProbe3d);
+  Serial.print(" max_key_gap_ms="); Serial.print(maxButtonGapMs);
+  Serial.print(" raw_paused="); Serial.println(pauseRawForDiagnostics);
+  maxButtonGapMs = 0;
 }
 
 // 单字符 USB 模块测试，不制造 SOS 事件或改变云端记录。
@@ -338,6 +362,7 @@ void feedbackTask() {
           drawScreen();
           Serial.println("screen re-initialized");
           break;
+        case 'p': pauseRawForDiagnostics = !pauseRawForDiagnostics; break;
         default: break;
       }
     }
@@ -391,7 +416,7 @@ void loop() {
     } else {
       countdownActive = false;
       inImpact = false;
-      LocalFeedback::stop();
+      if (!sosAlerting) LocalFeedback::stop();
     }
   }
   if (connected) commandTask();
@@ -411,7 +436,7 @@ void loop() {
     float gx = imu.readFloatGyroX();
     float gy = imu.readFloatGyroY();
     float gz = imu.readFloatGyroZ();
-    sendRaw(now, ax, ay, az, gx, gy, gz);
+    if (!pauseRawForDiagnostics) sendRaw(now, ax, ay, az, gx, gy, gz);
 
     // —— 端侧初筛：冲击 → 持续静止 ——
     float g = readG(ax, ay, az);

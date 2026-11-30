@@ -106,7 +106,8 @@ inline void start(bool audio, bool motor, uint32_t milliseconds) {
 inline void tick() {
   if (!active) return;
   const uint32_t elapsed = millis() - startedAt;
-  if (elapsed >= duration) { stop(); return; }
+  // A zero duration means the alert is latched until an explicit stop/cancel.
+  if (duration != 0 && elapsed >= duration) { stop(); return; }
   const bool on = elapsed % 400 < 200;
   if (on == outputOn) return;
   outputOn = on;
