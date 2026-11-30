@@ -39,7 +39,7 @@
 #include "BandCommands.h"
 #include "LocalFeedback.h"
 
-#define FIRMWARE_VERSION "io-20261123-2"
+#define FIRMWARE_VERSION "io-20261130-1"
 
 #define DEVICE_NAME   "YianBand"   // 可改为 YianBand-01 等区分不同老人
 #define PIN_BTN_SOS   D6
@@ -60,6 +60,13 @@ bool     screenReady = false;      // 屏幕是否已初始化（断电/拔出�
 #define SCREEN_FONT u8g2_font_wqy12_t_gb2312   // 中文 12px（GB2312 全集）
 float    gNow = 1.0f;              // 供屏幕显示的最新合加速度
 uint32_t lastScreenMs = 0;
+// 屏幕上电时序：等电源/内部复位稳定再探测；初始化后再补发几次 init。
+// 屏幕即使没收到初始化序列也会照常 ACK 自己的 I2C 地址，探测无法发现"初始化被吞"，
+// 只能主动重发，否则上电首帧丢失后会永久黑屏（断电后不亮的主因）。
+const uint32_t SCR_SETTLE_MS    = 800;
+const uint8_t  SCR_REINIT_TIMES = 3;
+uint8_t  scrReinitLeft = 0;
+uint32_t scrReinitAtMs = 0;
 
 // —— 上报节奏 ——
 const uint32_t RAW_PERIOD_MS   = 50;    // 20 Hz 六轴（模型输入，≥14Hz 即可）
@@ -256,6 +263,7 @@ void screenTask() {
   uint32_t now = millis();
   if (now - lastScreenMs < 500) return;
   lastScreenMs = now;
+  if (now < SCR_SETTLE_MS) return;         // 上电稳定窗口：太早 init 会被屏幕忽略
 
   if (u8g2 == nullptr) {
     // 首次寻找屏幕：依次尝试两个常见地址
@@ -265,6 +273,8 @@ void screenTask() {
         scrAddr8 = addrs[a];
         u8g2 = new U8G2_SH1106_128X64_NONAME_F_HW_I2C(U8G2_R0, U8X8_PIN_NONE);
         screenInit();
+        scrReinitLeft = SCR_REINIT_TIMES;    // 首次 init 可能被吞，随后补发
+        scrReinitAtMs = now;
         return;                              // 本周期先初始化，下周期再绘制
       }
     }
@@ -278,8 +288,19 @@ void screenTask() {
     screenReady = false;
     return;
   }
-  if (!screenReady) screenInit();            // 重新接入：重发初始化序列
+  if (!screenReady) {                        // 重新接入：重发初始化序列
+    screenInit();
+    scrReinitLeft = SCR_REINIT_TIMES;
+    scrReinitAtMs = now;
+  }
   scrState = 2;
+  // 补发 init（每 500ms 一次，有上限）：u8g2 的 HW I2C 不检查写失败，
+  // 上电首帧若丢失，「地址仍会 ACK」导致旧代码永远不会重新初始化。
+  if (scrReinitLeft > 0 && now - scrReinitAtMs >= 500) {
+    scrReinitLeft--;
+    scrReinitAtMs = now;
+    screenInit();
+  }
   if (!Bluefruit.connected()) batteryPct = readBattery();
   drawScreen();
 }
@@ -296,6 +317,9 @@ void serialDiagnostics() {
   Serial.print(" feedback="); Serial.print(LocalFeedback::active);
   Serial.print(" motor="); Serial.print(LocalFeedback::useMotor && LocalFeedback::outputOn);
   Serial.print(" amp="); Serial.print(digitalRead(LocalFeedback::ampEnable));
+  Serial.print(" scr="); Serial.print(scrState);
+  Serial.print(" ready="); Serial.print(screenReady ? 1 : 0);
+  Serial.print(" scr_retry="); Serial.print(scrReinitLeft);
   Serial.print(" dma="); Serial.println(LocalFeedback::dmaBlocks);
 }
 
@@ -308,6 +332,12 @@ void feedbackTask() {
         case 'v': LocalFeedback::start(false, true, 2000); break;
         case 't': LocalFeedback::start(true, true, 2000); break;
         case 'x': LocalFeedback::stop(); Serial.println("feedback stopped"); break;
+        case 'i':                            // 强制重新初始化屏幕（等同拔插一次）
+          if (u8g2 == nullptr) { Serial.println("screen not detected"); break; }
+          screenInit();
+          drawScreen();
+          Serial.println("screen re-initialized");
+          break;
         default: break;
       }
     }
