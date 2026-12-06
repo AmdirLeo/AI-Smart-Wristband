@@ -38,8 +38,9 @@
 #include "SosControls.h"
 #include "BandCommands.h"
 #include "LocalFeedback.h"
+#include "EventRetry.h"
 
-#define FIRMWARE_VERSION "io-20261130-2"
+#define FIRMWARE_VERSION "io-20261206-1"
 
 #define DEVICE_NAME   "YianBand"   // 可改为 YianBand-01 等区分不同老人
 #define PIN_BTN_SOS   D6
@@ -88,6 +89,7 @@ bool     countdownActive = false;
 uint32_t countdownEndMs = 0;
 SosControls buttons;
 BandCommands commands;
+EventRetry eventRetry;   // ev 帧等 App 回执，未回执则重发（App 按 kind:q 去重）
 bool sosAlerting = false;
 uint32_t sosNoticeUntil = 0;
 uint32_t maxButtonGapMs = 0;
@@ -115,10 +117,13 @@ void sendFrame(const char* json) {
 
 void sendEvent(const char* kind, float impact, float stillSec, float conf) {
   char buf[96];
+  const uint16_t q = seq++;
   snprintf(buf, sizeof(buf),
            "{\"t\":\"ev\",\"k\":\"%s\",\"i\":%.2f,\"w\":%.1f,\"c\":%.2f,\"q\":%u}\n",
-           kind, impact, stillSec, conf, seq++);
+           kind, impact, stillSec, conf, (unsigned)q);
   sendFrame(buf);
+  // 连上手机才等回执：未收到 {"t":"ok","q":q} 就重发（App 按 kind:q 去重，重发幂等）
+  if (Bluefruit.connected()) eventRetry.track(q, buf, millis());
   if (Serial) Serial.print(buf); // USB 可核对按键是否产生了事件
 }
 
@@ -171,7 +176,40 @@ void commandTask() {
         countdownActive = false;
         inImpact = false;
         break;
+      case BandCommand::ack:
+        if (eventRetry.ack(commands.ackSeq) && Serial) {
+          Serial.print("[ev] ack q=");
+          Serial.println(commands.ackSeq);
+        }
+        break;
       default: break;
+    }
+  }
+}
+
+// 事件重发：App 在后台被挂起时收不到 ev 帧、也就不会回 ack —— 这里按原样重发同一帧，
+// App 回到前台后按 kind:q 去重，仍能补上这次跌倒/SOS 告警。
+void eventTask(bool connected) {
+  char frame[96];
+  for (;;) {
+    const EventRetry::Action a =
+        eventRetry.update(millis(), connected, frame, sizeof(frame));
+    if (a == EventRetry::Action::none) break;
+    if (a == EventRetry::Action::resend) {
+      sendFrame(frame);
+      if (Serial) {
+        Serial.print("[ev] resend q=");
+        Serial.print(eventRetry.lastSeq);
+        Serial.print(" send=");
+        Serial.println(eventRetry.lastSends);
+      }
+    } else {
+      if (Serial) {
+        Serial.print("[ev] give up q=");
+        Serial.print(eventRetry.lastSeq);
+        Serial.print(" sends=");
+        Serial.println(eventRetry.lastSends);
+      }
     }
   }
 }
@@ -422,6 +460,7 @@ void loop() {
   if (connected) commandTask();
   else while (bleuart.available()) bleuart.read();
   buttonTask(now, connected); // 断连时仍可取消已有提示；离线短按不补发。
+  eventTask(connected);       // 未收到 App 回执的事件帧重发
   feedbackTask();
   serialDiagnostics();
   screenTask();

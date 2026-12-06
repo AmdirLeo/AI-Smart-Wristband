@@ -68,4 +68,19 @@ int main() {
   for (char c : "{\"t\":\"sos-") if (c) parser.push(c);
   parser.reset(); // disconnect cannot leave a prefix for the next connection
   for (char c : "on\"}\n") if (c) assert(parser.push(c) == BandCommand::none);
+
+  // 事件回执 {"t":"ok","q":N}：解析序号，乱七八糟的 ok 帧不算数
+  BandCommands acks;
+  for (char c : "{\"t\":\"ok\",\"q\":17}\n") {
+    if (acks.push(c) == BandCommand::ack) break;
+  }
+  assert(acks.ackSeq == 17);
+  for (char c : "{\"t\":\"ok\"}\n") assert(acks.push(c) != BandCommand::ack);
+  for (char c : "{\"t\":\"ok\",\"q\":x}\n") assert(acks.push(c) != BandCommand::ack);
+  for (char c : "{\"t\":\"ok\",\"q\":70000}\n") assert(acks.push(c) != BandCommand::ack);
+  BandCommands maxAck;
+  for (char c : "{\"t\":\"ok\",\"q\":65535}\n") {
+    if (maxAck.push(c) == BandCommand::ack) break;
+  }
+  assert(maxAck.ackSeq == 65535);
 }

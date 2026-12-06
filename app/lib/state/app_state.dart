@@ -101,6 +101,9 @@ class AppState extends ChangeNotifier {
     if (!const ['sos', 'cancel', 'fall'].contains(kind)) return Future.value();
     final seq = frame.raw['q'];
     if (seq is int) {
+      // 先回执 {t:ok,q:N}：手环收不到 ack 会重发同一帧（重发按 kind:seq 去重，安全）。
+      // 必须在去重返回之前回，否则重发永远等不到确认。
+      unawaited(ble.send(BandProtocolParser.frameAck(seq)));
       if (!_seenBandEvents.add('$kind:$seq')) return Future.value();
       if (_seenBandEvents.length > 128) {
         _seenBandEvents.remove(_seenBandEvents.first);

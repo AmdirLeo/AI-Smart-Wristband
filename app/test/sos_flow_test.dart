@@ -387,7 +387,9 @@ void main() {
 
   test('band SOS does not echo a second start command to the band', () async {
     await state.handleBandEvent(event('sos', 99));
-    expect(band.sent, isEmpty);
+    final sent = band.sent.join();
+    expect(sent.contains('sos-on'), isFalse); // 不回发 sos-on：手环自己已经在告警
+    expect(sent, contains('{"t":"ok","q":99}\n')); // 但必须回执，否则手环会重发
     expect(state.sosAlerting, isTrue);
   });
 
@@ -402,6 +404,19 @@ void main() {
   List<List<double>> tenSecondWindow() => [
     for (var t = 0; t <= 10; t++) [t.toDouble(), 0.1, 0.2, 1.0, 0.0, 0.0, 0.0],
   ];
+
+  // —— 事件回执：手环未收到 ack 会重发，App 必须回执且不重复处理 ——
+
+  test('手环事件回执：收到 ev 帧即回 {ok,q:N}，重复帧也回执但不重复处理', () async {
+    await state.handleBandEvent(event('fall', 42));
+    expect(band.sent, contains('{"t":"ok","q":42}\n'));
+    expect(state.bandFallPending, isTrue);
+
+    band.sent.clear();
+    await state.handleBandEvent(event('fall', 42)); // 手环重发的同一帧
+    expect(band.sent, contains('{"t":"ok","q":42}\n')); // 仍然回执
+    expect(state.bandFallPending, isTrue); // 但只挂起一次
+  });
 
   test('端侧跌倒：窗口未就绪先本地告警，窗口够长后自动补传', () async {
     SharedPreferences.setMockInitialValues({});
