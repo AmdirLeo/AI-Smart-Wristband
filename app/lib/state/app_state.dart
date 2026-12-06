@@ -50,6 +50,14 @@ class AppState extends ChangeNotifier {
 
   // —— 识别与事件 ——
   bool predicting = false;
+
+  // —— 手环端侧初筛跌倒：本地先告警 + 排队上传（安全告警绝不静默丢弃） ——
+  bool _bandFallPending = false;
+  bool _bandFallUploading = false;
+  String _bandFallNote = '';
+  DateTime _lastBandFallTry = DateTime.fromMillisecondsSinceEpoch(0);
+  /// 是否有端侧跌倒在等待补传（UI 可据此提示）
+  bool get bandFallPending => _bandFallPending;
   PredictResult? lastResult;
   final List<Recognition> events = []; // 本会话识别产生的事件（服务端无历史查询接口）
   MsEvent? activeEvent; // 正在弹窗确认的事件
@@ -101,7 +109,62 @@ class AppState extends ChangeNotifier {
     // SOS 与取消立即更新监护人界面，不排在推理或 HTTP 请求后面。
     if (kind == 'sos') return sendSos(source: 'band');
     if (kind == 'cancel') return _cancelFromBand();
-    return runPredict();
+    return _onBandFall(frame);
+  }
+
+  /// 手环端侧初筛的跌倒：先本地提示（语音 + 记录），再排队上传云端复核。
+  /// 端侧初筛是安全告警，任何情况下都不能静默丢弃。
+  Future<void> _onBandFall(BandFrame frame) async {
+    if (_disposed) return;
+    final gPeak = frame.numOf('i');
+    final stillSec = frame.numOf('w');
+    _bandFallNote = '冲击 ${gPeak.toStringAsFixed(1)}g / 静止 ${stillSec.toStringAsFixed(1)}s';
+    _bandFallPending = true;
+    lastError = null;
+    _setInfo('手环端侧初筛：疑似跌倒（$_bandFallNote），正在上传云端确认…');
+    unawaited(tts.speak('手环检测到疑似跌倒，正在上传云端确认，请立即核实老人情况。'));
+    await retryBandFallUpload();
+  }
+
+  /// 上传端侧跌倒做云端识别：窗口/云端/并发任一不满足都保留待传状态，
+  /// 之后由六轴帧到达或心跳兜底自动补传。
+  Future<void> retryBandFallUpload() async {
+    if (_disposed || !_bandFallPending || _bandFallUploading || predicting) return;
+
+    // 窗口还在攒：直接返回，不消耗限频配额（raw 帧到达会再次触发）
+    if (rawWindow.length < 10 || !windowReady) {
+      _setInfo('端侧初筛：疑似跌倒（$_bandFallNote）；六轴窗口还在攒（需 10–20s），够长后自动补传');
+      return;
+    }
+
+    // 从这之后都会联网：记下时间，raw 帧钩子据此限频（3s），避免失败后每帧重试
+    _lastBandFallTry = DateTime.now();
+    _bandFallUploading = true;
+    try {
+      if (!serverOk) {
+        await testServer();
+        if (!serverOk) {
+          _setInfo('端侧初筛：疑似跌倒（$_bandFallNote）；云端不可达，已挂起，恢复后自动补传');
+          return;
+        }
+      }
+      if (await runPredict(fromBandFall: true)) {
+        _bandFallPending = false; // 已交给云端处理（判跌倒或判正常都算处理完）
+        _bandFallNote = '';
+      } else {
+        _setInfo('端侧初筛：疑似跌倒（$_bandFallNote）；上传未完成，稍后自动重试'
+            '${lastError == null ? '' : '：$lastError'}');
+      }
+    } finally {
+      _bandFallUploading = false;
+    }
+  }
+
+  /// 仅在文案变化时通知 UI：raw 帧 20Hz 触发检查时不会反复重建界面
+  void _setInfo(String msg) {
+    if (lastInfo == msg) return;
+    lastInfo = msg;
+    notifyListeners();
   }
 
   Future<void> _cancelFromBand() async {
@@ -201,6 +264,7 @@ class AppState extends ChangeNotifier {
   void _startTimers() {
     _hbTimer ??= Timer.periodic(const Duration(seconds: 30), (_) async {
       if (!serverOk) await testServer();
+      if (_bandFallPending) await retryBandFallUpload(); // 端侧跌倒补传兜底
     });
   }
 
@@ -293,6 +357,14 @@ class AppState extends ChangeNotifier {
               rawWindow.last[0] - rawWindow.first[0] > 19.5) {
             rawWindow.removeAt(0);
           }
+          // 端侧跌倒在等窗口时：窗口够长且距上次联网尝试 ≥3s 就自动补传
+          if (_bandFallPending &&
+              windowReady &&
+              !predicting &&
+              DateTime.now().difference(_lastBandFallTry) >=
+                  const Duration(seconds: 3)) {
+            unawaited(retryBandFallUpload());
+          }
           // 实时指标从六轴推导（20Hz 刷新，st 帧只负责电量）
           final ax = row[1], ay = row[2], az = row[3];
           final g = sqrt(ax * ax + ay * ay + az * az);
@@ -352,25 +424,34 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// 上传当前六轴窗口做跌倒分类
-  Future<void> runPredict() async {
-    if (predicting || (activeEvent != null && !activeEvent!.status.terminal)) {
-      return;
+  /// 上传当前六轴窗口做跌倒分类。
+  /// [fromBandFall] = true 表示由手环端侧初筛触发：此时不受“正在展示的未处理事件”
+  /// 限制（安全告警优先），但仍不会覆盖屏幕上的 SOS / 待确认事件弹窗。
+  Future<bool> runPredict({bool fromBandFall = false}) async {
+    if (predicting) return false;
+    if (!fromBandFall && activeEvent != null && !activeEvent!.status.terminal) {
+      return false;
     }
     if (rawWindow.length < 10) {
-      lastError = '还没有六轴数据：连接手环、打开演示模式或加载公开样例';
-      notifyListeners();
-      return;
+      if (!fromBandFall) {
+        lastError = '还没有六轴数据：连接手环、打开演示模式或加载公开样例';
+        notifyListeners();
+      }
+      return false;
     }
     if (!serverOk) {
-      lastError = '云端未连接，无法识别';
-      notifyListeners();
-      return;
+      if (!fromBandFall) {
+        lastError = '云端未连接，无法识别';
+        notifyListeners();
+      }
+      return false;
     }
     if (!windowReady) {
-      lastError = '记录时长需 10–20 秒，当前 ${windowSeconds.toStringAsFixed(1)} 秒';
-      notifyListeners();
-      return;
+      if (!fromBandFall) {
+        lastError = '记录时长需 10–20 秒，当前 ${windowSeconds.toStringAsFixed(1)} 秒';
+        notifyListeners();
+      }
+      return false;
     }
     predicting = true;
     notifyListeners();
@@ -380,22 +461,30 @@ class AppState extends ChangeNotifier {
       final ev = r.event;
       if (ev != null) {
         events.insert(0, Recognition(result: r, event: ev));
-        // 推理结果不能覆盖正在展示的 SOS。
-        if (activeEvent?.isSos != true) {
+        // 推理结果不能覆盖正在展示的 SOS，也不能顶掉未处理的事件弹窗。
+        final sosOnScreen = activeEvent?.isSos == true;
+        final busy = activeEvent != null && !activeEvent!.status.terminal;
+        if (!sosOnScreen && !busy) {
           activeEvent = ev;
           _startPoll(ev.id);
-        }
-        if (activeEvent?.isSos != true) {
-          await tts.speak('检测到老人疑似跌倒，请立即核实老人情况。');
+          if (!fromBandFall) {
+            // 端侧初筛在收到帧时已经播报过，避免重复播报
+            await tts.speak('检测到老人疑似跌倒，请立即核实老人情况。');
+          }
+        } else {
+          lastInfo = '云端确认：疑似跌倒已记录；当前有未处理事件，请在告警记录中查看';
         }
       } else {
         lastInfo =
             '识别：正常（分数 ${r.score.toStringAsFixed(3)} < 阈值 ${r.threshold.toStringAsFixed(3)}）';
       }
+      return true;
     } on ApiException catch (e) {
       lastError = '识别失败(${e.statusCode})：${e.message}';
+      return false;
     } catch (e) {
       lastError = '识别失败：$e';
+      return false;
     } finally {
       predicting = false;
       notifyListeners();

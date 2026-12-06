@@ -53,6 +53,19 @@ class FakeApi extends ModelServiceClient {
       reason: 'wearer_cancelled',
     );
   }
+
+  final predictCalls = <List<List<double>>>[];
+  PredictResult predictResult = PredictResult(
+    label: FallLabel.nonFall,
+    score: 0.1,
+    threshold: 0.5,
+  );
+
+  @override
+  Future<PredictResult> predict(List<List<double>> samples) async {
+    predictCalls.add(samples);
+    return predictResult;
+  }
 }
 
 class FakeSpeech extends TtsService {
@@ -382,5 +395,83 @@ void main() {
     await state.handleBandEvent(event('cancel', 3));
     expect(api.cancelled, isEmpty);
     expect(state.events, isEmpty);
+  });
+
+  // —— 手环端侧初筛跌倒：本地先告警 + 排队补传（不能静默丢弃） ——
+
+  List<List<double>> tenSecondWindow() => [
+    for (var t = 0; t <= 10; t++) [t.toDouble(), 0.1, 0.2, 1.0, 0.0, 0.0, 0.0],
+  ];
+
+  test('端侧跌倒：窗口未就绪先本地告警，窗口够长后自动补传', () async {
+    SharedPreferences.setMockInitialValues({});
+    await state.init();
+    state.serverOk = true;
+
+    band.receive('{"t":"ev","k":"fall","i":3.42,"w":5.1,"c":0.85,"q":7}\n');
+    await pumpEventQueue();
+    expect(state.bandFallPending, isTrue); // 已挂起，不会丢
+    expect(api.predictCalls, isEmpty); // 窗口不够，先不上传
+    expect(speech.spoken, hasLength(1)); // 本地已语音告警
+    expect(state.lastInfo, contains('疑似跌倒'));
+
+    // 手环继续上报六轴帧 → 攒够 10 秒窗口
+    for (var t = 0; t <= 10; t++) {
+      band.receive('{"t":"raw","s":[$t,0.1,0.2,1.0,0.0,0.0,0.0]}\n');
+    }
+    await pumpEventQueue();
+    expect(api.predictCalls, hasLength(1)); // 自动补传
+    expect(state.bandFallPending, isFalse);
+  });
+
+  test('端侧跌倒：有未处理事件时照样上传，但不顶掉原弹窗', () async {
+    SharedPreferences.setMockInitialValues({});
+    await state.init();
+    state.serverOk = true;
+    state.rawWindow = tenSecondWindow();
+    state.activeEvent = MsEvent(
+      id: 'pending-fall',
+      status: MsEventStatus.pending,
+      createdAt: 0,
+      deadline: 1e12,
+    );
+    api.predictResult = PredictResult(
+      label: FallLabel.suspectedFall,
+      score: 0.9,
+      threshold: 0.35,
+      event: MsEvent(
+        id: 'cloud-fall',
+        status: MsEventStatus.pending,
+        createdAt: 0,
+        deadline: 1e12,
+      ),
+    );
+
+    band.receive('{"t":"ev","k":"fall","i":3.40,"w":5.0,"c":0.85,"q":8}\n');
+    await pumpEventQueue();
+    expect(api.predictCalls, hasLength(1)); // 旧代码会在这里被静默丢弃
+    expect(state.events, hasLength(1)); // 记录已落
+    expect(state.activeEvent!.id, 'pending-fall'); // 不顶掉原有事件弹窗
+    expect(state.bandFallPending, isFalse);
+    expect(state.lastInfo, contains('已记录'));
+  });
+
+  test('端侧跌倒：云端不可达时挂起，恢复后仍能补传', () async {
+    SharedPreferences.setMockInitialValues({});
+    await state.init(); // FakeApi.ping() = false → 云端不可达
+    state.rawWindow = tenSecondWindow();
+
+    band.receive('{"t":"ev","k":"fall","i":3.40,"w":5.0,"c":0.85,"q":9}\n');
+    await pumpEventQueue();
+    expect(api.predictCalls, isEmpty);
+    expect(state.bandFallPending, isTrue);
+    expect(state.lastInfo, contains('挂起'));
+
+    // 云端恢复 → 心跳/补传路径
+    state.serverOk = true;
+    await state.retryBandFallUpload();
+    await pumpEventQueue();
+    expect(api.predictCalls, hasLength(1));
+    expect(state.bandFallPending, isFalse);
   });
 }
