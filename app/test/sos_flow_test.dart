@@ -401,9 +401,47 @@ void main() {
 
   // —— 手环端侧初筛跌倒：本地先告警 + 排队补传（不能静默丢弃） ——
 
+  // 20Hz 的 10 秒窗口（201 行、最大间隔 0.05s、有效速率 20Hz），
+  // 与服务端 pipeline 的质量门一致
   List<List<double>> tenSecondWindow() => [
-    for (var t = 0; t <= 10; t++) [t.toDouble(), 0.1, 0.2, 1.0, 0.0, 0.0, 0.0],
+    for (var i = 0; i <= 200; i++) [i * 0.05, 0.1, 0.2, 1.0, 0.0, 0.0, 0.0],
   ];
+
+  test('窗口契约与服务端一致：9.5 秒不算就绪，10.0 秒才算', () {
+    state.rawWindow = [
+      for (var i = 0; i <= 190; i++) [i * 0.05, 0.1, 0.2, 1.0, 0.0, 0.0, 0.0],
+    ]; // 9.5s
+    expect(state.windowSeconds, closeTo(9.5, 0.01));
+    expect(state.windowReady, isFalse); // 旧代码这里为 true → 服务端必然 422
+    expect(state.windowProblem, contains('时长'));
+    state.rawWindow = tenSecondWindow();
+    expect(state.windowSeconds, closeTo(10.0, 0.01));
+    expect(state.windowReady, isTrue);
+    expect(state.windowProblem, isNull);
+  });
+
+  test('本地预检：间断 / 低采样率 / 时长不足都能提前识别', () {
+    // 10.95 秒窗口里插一个 0.95 秒空档（>0.75s）
+    final gapped = <List<double>>[
+      for (var i = 0; i <= 60; i++) [i * 0.05, 0.1, 0.2, 1.0, 0.0, 0.0, 0.0],
+      for (var i = 1; i <= 140; i++)
+        [3.0 + 0.9 + i * 0.05, 0.1, 0.2, 1.0, 0.0, 0.0, 0.0],
+    ];
+    state.rawWindow = gapped;
+    expect(state.windowProblem, contains('采样间断'));
+
+    // 12.4Hz：10.48 秒只有 131 行（间隔 0.08s，未超 0.75s）
+    state.rawWindow = [
+      for (var i = 0; i <= 130; i++) [i * 0.08, 0.1, 0.2, 1.0, 0.0, 0.0, 0.0],
+    ];
+    expect(state.windowProblem, contains('采样率'));
+
+    // 时长不足
+    state.rawWindow = [
+      for (var i = 0; i <= 99; i++) [i * 0.05, 0.1, 0.2, 1.0, 0.0, 0.0, 0.0],
+    ];
+    expect(state.windowProblem, contains('时长'));
+  });
 
   // —— 事件回执：手环未收到 ack 会重发，App 必须回执且不重复处理 ——
 
@@ -430,9 +468,9 @@ void main() {
     expect(speech.spoken, hasLength(1)); // 本地已语音告警
     expect(state.lastInfo, contains('疑似跌倒'));
 
-    // 手环继续上报六轴帧 → 攒够 10 秒窗口
-    for (var t = 0; t <= 10; t++) {
-      band.receive('{"t":"raw","s":[$t,0.1,0.2,1.0,0.0,0.0,0.0]}\n');
+    // 手环继续上报 20Hz 六轴帧 → 攒够 10 秒窗口
+    for (var i = 0; i <= 200; i++) {
+      band.receive('{"t":"raw","s":[${i * 0.05},0.1,0.2,1.0,0.0,0.0,0.0]}\n');
     }
     await pumpEventQueue();
     expect(api.predictCalls, hasLength(1)); // 自动补传
@@ -469,6 +507,22 @@ void main() {
     expect(state.activeEvent!.id, 'pending-fall'); // 不顶掉原有事件弹窗
     expect(state.bandFallPending, isFalse);
     expect(state.lastInfo, contains('已记录'));
+  });
+
+  test('端侧跌倒：窗口质量不合格时不发请求，只提示原因', () async {
+    SharedPreferences.setMockInitialValues({});
+    await state.init();
+    state.serverOk = true;
+    // 1Hz、间隔 1 秒的窗口：服务端必然 422（间断 >0.75s）
+    state.rawWindow = [
+      for (var t = 0; t <= 10; t++) [t.toDouble(), 0.1, 0.2, 1.0, 0.0, 0.0, 0.0],
+    ];
+
+    band.receive('{"t":"ev","k":"fall","i":3.40,"w":5.0,"c":0.85,"q":10}\n');
+    await pumpEventQueue();
+    expect(api.predictCalls, isEmpty); // 不再拿注定被拒的数据撞服务端
+    expect(state.bandFallPending, isTrue); // 仍挂起，等窗口滑动后重试
+    expect(state.lastInfo, contains('采样间断'));
   });
 
   test('端侧跌倒：云端不可达时挂起，恢复后仍能补传', () async {

@@ -45,8 +45,35 @@ class AppState extends ChangeNotifier {
     return (rawWindow.last[0] - rawWindow.first[0]).abs();
   }
 
-  /// 服务端要求记录时长 10–20 秒
-  bool get windowReady => windowSeconds >= 9.5 && windowSeconds <= 20.5;
+  /// 服务端契约：共享时长必须落在 10–20 秒（pipeline.MIN_SECONDS / MAX_SECONDS）。
+  /// 下界必须是 10.0：写成 9.5 会把 9.5–10.0 秒的记录发上去，服务端必然 422。
+  bool get windowReady => windowSeconds >= 10.0 && windowSeconds <= 20.0;
+
+  /// 本地预检服务端的质量门（pipeline.clean_stream / align_streams）：
+  /// 时长不在 10–20 秒、相邻帧间隔超过 0.75 秒、有效采样率低于 14 Hz
+  /// 都会被服务端以 422「记录质量不符合要求」拒掉。先在这里算出来：
+  /// 一是给出可读原因，二是避免拿注定被拒的数据反复撞服务端。
+  /// 返回 null 表示当前窗口符合服务端要求。
+  String? get windowProblem {
+    if (rawWindow.length < 10) return '六轴数据不足（${rawWindow.length} 行）';
+    final span = windowSeconds;
+    if (span < 10.0 || span > 20.0) {
+      return '记录时长 ${span.toStringAsFixed(1)}s 不在 10–20s 内';
+    }
+    var maxGap = 0.0;
+    for (var i = 1; i < rawWindow.length; i++) {
+      final gap = (rawWindow[i][0] - rawWindow[i - 1][0]).abs();
+      if (gap > maxGap) maxGap = gap;
+    }
+    if (maxGap > 0.75) {
+      return '采样间断约 ${maxGap.toStringAsFixed(1)}s（超过 0.75s，蓝牙丢帧）';
+    }
+    final rate = (rawWindow.length - 1) / span;
+    if (rate < 14.0) {
+      return '有效采样率约 ${rate.round()}Hz（低于 14Hz，蓝牙带宽不足）';
+    }
+    return null;
+  }
 
   // —— 识别与事件 ——
   bool predicting = false;
@@ -134,9 +161,10 @@ class AppState extends ChangeNotifier {
   Future<void> retryBandFallUpload() async {
     if (_disposed || !_bandFallPending || _bandFallUploading || predicting) return;
 
-    // 窗口还在攒：直接返回，不消耗限频配额（raw 帧到达会再次触发）
-    if (rawWindow.length < 10 || !windowReady) {
-      _setInfo('端侧初筛：疑似跌倒（$_bandFallNote）；六轴窗口还在攒（需 10–20s），够长后自动补传');
+    // 窗口还不可用：直接返回，不消耗限频配额、也不发注定被拒的请求
+    final problem = windowProblem;
+    if (problem != null) {
+      _setInfo('端侧初筛：疑似跌倒（$_bandFallNote）；$problem，窗口滑动后自动重试');
       return;
     }
 
@@ -449,9 +477,10 @@ class AppState extends ChangeNotifier {
       }
       return false;
     }
-    if (!windowReady) {
+    final problem = windowProblem;
+    if (problem != null) {
       if (!fromBandFall) {
-        lastError = '记录时长需 10–20 秒，当前 ${windowSeconds.toStringAsFixed(1)} 秒';
+        lastError = '记录不符合服务端要求：$problem';
         notifyListeners();
       }
       return false;
