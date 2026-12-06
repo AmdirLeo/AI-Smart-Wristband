@@ -90,6 +90,13 @@ class BleService {
         try {
           await device.requestMtu(185);
         } catch (_) {/* 协商失败不影响通信，只是帧要拆包 */}
+        try {
+          // 20Hz 六轴上报需要快连接间隔：默认 balanced 会把有效速率压到 ~5Hz，
+          // 低于服务端 14Hz 的质量门（实机读数 19.4s/95 行 ≈ 4.8Hz）。
+          await device.requestConnectionPriority(
+            connectionPriorityRequest: ConnectionPriority.high,
+          );
+        } catch (_) {/* 个别机型不支持，忽略 */}
       }
       final services = await device.discoverServices();
       BluetoothService? nus;

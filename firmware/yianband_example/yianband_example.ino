@@ -40,7 +40,7 @@
 #include "LocalFeedback.h"
 #include "EventRetry.h"
 
-#define FIRMWARE_VERSION "io-20261206-1"
+#define FIRMWARE_VERSION "io-20261206-2"
 
 #define DEVICE_NAME   "YianBand"   // 可改为 YianBand-01 等区分不同老人
 #define PIN_BTN_SOS   D6
@@ -96,16 +96,20 @@ uint32_t maxButtonGapMs = 0;
 bool pauseRawForDiagnostics = false;
 
 
-// 分片发送：BLEUart 内部 FIFO 一次只接受约 MTU-3 字节（默认 MTU=23 时仅 20），
-// 超长帧的剩余部分会被直接丢弃 → 必须分片 + 背压重试。
+// 分片发送：BLEUart 的 TX FIFO 一次约接受 MTU-3 字节。
+// 默认 SoftDevice 配置是 MTU=23（每包 20 字节）：一帧 raw 约 80 字节要拆 4 个 BLE 通知，
+// 手机端实测只剩 ~5Hz，低于服务端 14Hz 的质量门，所以这里按协商后的 MTU 发送。
+uint16_t txChunk = 20;      // 当前连接的分片上限（= MTU-3）
+uint32_t txFrames = 0;      // 成功发出的完整帧数
+uint32_t txAborts = 0;      // 因断连/超时被截断的帧数
 void sendFrame(const char* json) {
   int len = strlen(json);
   int off = 0;
   const uint32_t started = millis();
   while (off < len) {
-    if (!Bluefruit.connected() || millis() - started > 250) return;
+    if (!Bluefruit.connected() || millis() - started > 250) { ++txAborts; return; }
     int n = len - off;
-    if (n > 20) n = 20;   // MTU=23 时单包上限 20 字节（保守值，协商大 MTU 后同样可用）
+    if (n > (int)txChunk) n = txChunk;
     size_t w = bleuart.write((const uint8_t*)json + off, n);
     if (w == 0) {
       delay(1);           // FIFO 满，等待排空后重试
@@ -113,6 +117,14 @@ void sendFrame(const char* json) {
     }
     off += w;
   }
+  ++txFrames;
+}
+
+// 协商后的 MTU 决定单次写入上限；手机 requestMtu(185) 之后 MTU 才会变大，所以定期刷新。
+void updateTxChunk() {
+  BLEConnection* conn = Bluefruit.Connection(0);
+  const uint16_t mtu = (conn && Bluefruit.connected()) ? conn->getMtu() : 23;
+  txChunk = mtu > 23 ? (uint16_t)(mtu - 3) : 20;
 }
 
 void sendEvent(const char* kind, float impact, float stillSec, float conf) {
@@ -378,6 +390,14 @@ void serialDiagnostics() {
   Serial.print(" ready="); Serial.print(screenReady ? 1 : 0);
   Serial.print(" scr_retry="); Serial.print(scrReinitLeft);
   Serial.print(" dma="); Serial.print(LocalFeedback::dmaBlocks);
+  updateTxChunk();                       // 手机可能刚把 MTU 谈大
+  BLEConnection* conn = Bluefruit.Connection(0);
+  const bool linked = conn && Bluefruit.connected();
+  Serial.print(" mtu_max="); Serial.print(Bluefruit.getMaxMtu(BLE_GAP_ROLE_PERIPH));
+  Serial.print(" mtu="); Serial.print(linked ? conn->getMtu() : 0);
+  Serial.print(" ci="); Serial.print(linked ? conn->getConnectionInterval() : 0);
+  Serial.print(" tx_ok="); Serial.print(txFrames);
+  Serial.print(" tx_abort="); Serial.print(txAborts);
   Serial.print(" i2c3c="); Serial.print(scrProbe3c);
   Serial.print(" i2c3d="); Serial.print(scrProbe3d);
   Serial.print(" max_key_gap_ms="); Serial.print(maxButtonGapMs);
@@ -424,6 +444,7 @@ void setup() {
   if (imu.begin() != 0) { /* IMU 初始化失败：LED 常亮提示 */ }
   Wire.begin();                             // 硬件 I2C（D4=SDA, D5=SCL）
 
+  Bluefruit.configPrphBandwidth(BANDWIDTH_MAX);   // MTU 23 → 247：20Hz raw 才发得动
   Bluefruit.begin();
   Bluefruit.autoConnLed(false);
   Bluefruit.setTxPower(4);
@@ -451,6 +472,13 @@ void loop() {
     buttons.suppressTap = true;
     if (connected) {
       bootMs = lastRawMs = lastStateMs = now;
+      // 连接间隔默认可能 30–50ms，会压住 20Hz 上报：申请 7.5–15ms（手机侧可拒绝）
+      const bool tuned = Bluefruit.Periph.setConnInterval(6, 12);
+      updateTxChunk();
+      if (Serial) {
+        Serial.print("[ble] connected: setConnInterval ");
+        Serial.println(tuned ? "requested (7.5-15ms)" : "failed");
+      }
     } else {
       countdownActive = false;
       inImpact = false;
